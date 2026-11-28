@@ -1,5 +1,6 @@
 pub mod app;
 pub mod associations;
+pub mod launch;
 pub mod library;
 pub mod lyrics;
 pub mod playback;

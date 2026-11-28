@@ -33,12 +33,96 @@ pub(crate) fn started_from_autostart() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--from-autostart")
 }
 
+const PLAY_URL_FLAG: &str = "--play-url";
+/// URLs are passed verbatim to mpv; cap the length to avoid absurd argv input.
+const MAX_PLAY_URL_LEN: usize = 8192;
+const STREAM_SCHEMES: [&str; 4] = ["http://", "https://", "rtmp://", "rtsp://"];
+
+fn is_supported_stream_url(value: &str) -> bool {
+    STREAM_SCHEMES.iter().any(|scheme| {
+        value.len() >= scheme.len()
+            && value.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+    })
+}
+
+/// `--play-url=<url>` (or `--play-url <url>`) for a direct network stream launch.
+/// Only the validated string is forwarded to the player: no shell, no command
+/// interpolation, no filesystem access.
+fn play_url_from_args(args: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        let value = if let Some(rest) = arg.strip_prefix("--play-url=") {
+            rest.to_string()
+        } else if arg == PLAY_URL_FLAG {
+            args.next()?
+        } else {
+            continue;
+        };
+
+        if value.is_empty() || value.len() > MAX_PLAY_URL_LEN {
+            tracing::warn!("Ignoring --play-url: value is empty or too long.");
+            continue;
+        }
+        if !is_supported_stream_url(&value) {
+            tracing::warn!("Ignoring --play-url: unsupported URL scheme.");
+            continue;
+        }
+        return Some(value);
+    }
+    None
+}
+
+/// Decode trivial `%XX` escapes for a URL basename without pulling in another
+/// dependency. Invalid escapes or invalid UTF-8 fall back to the raw string.
+fn percent_decode_trivial(value: &str) -> String {
+    if !value.contains('%') {
+        return value.to_string();
+    }
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push(high << 4 | low);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| value.to_string())
+}
+
 /// Media files passed to the process, ignoring the executable and flags.
+/// A `--play-url=<url>` argument (and the value of a split `--play-url <url>`)
+/// is a stream, not a file, so it must never reach the importer.
 fn media_paths_from_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
-    args.into_iter()
-        .skip(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .collect()
+    let mut args = args.into_iter().skip(1).peekable();
+    let mut paths = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg.starts_with("--play-url=") {
+            continue;
+        }
+        if arg == PLAY_URL_FLAG {
+            // Consume the URL value so it is not mistaken for a file path.
+            let _ = args.next();
+            continue;
+        }
+        if !arg.starts_with('-') {
+            paths.push(arg);
+        }
+    }
+    paths
 }
 
 fn media_available(media: &models::MediaItem) -> bool {
@@ -132,7 +216,13 @@ fn focus_main_window(app: &tauri::AppHandle) {
 }
 
 /// Import OS-provided files and play the first one, off the UI thread.
+/// While locked (workspace chooser / password screen) the paths are stashed
+/// and replayed by `replay_pending_launch` after the user unlocks.
 fn play_launched_files(state: AppState, paths: Vec<String>) {
+    if state.is_locked() {
+        state.stash_launch_paths(paths);
+        return;
+    }
     std::thread::spawn(move || {
         let playback_path = paths.first().cloned();
         if let Err(error) = commands::library::import_files_impl(&state, paths) {
@@ -141,7 +231,15 @@ fn play_launched_files(state: AppState, paths: Vec<String>) {
         }
         let Some(path) = playback_path else { return };
         let media = {
-            let conn = state.unlocked_db().unwrap();
+            // A lock/switch may have happened while importing; never panic on
+            // a now-empty in-memory DB, and never hand stale paths to mpv.
+            let conn = match state.unlocked_db() {
+                Ok(conn) => conn,
+                Err(error) => {
+                    tracing::warn!("Launched file was locked before playback: {error}");
+                    return;
+                }
+            };
             Repository::get_media_by_path(&conn, &path)
         };
         match media {
@@ -156,6 +254,82 @@ fn play_launched_files(state: AppState, paths: Vec<String>) {
     });
 }
 
+/// Play a network stream launched with `--play-url`, off the UI thread.
+/// The item is built in memory exactly like Home.vue's `playStream()`;
+/// `AppState::play_media` upserts stream URLs (fingerprint `stream:<url>`),
+/// so no filesystem metadata lookup is involved.
+fn play_stream_url(state: AppState, url: String) {
+    if state.is_locked() {
+        // `play_media` refuses locked workspaces, so defer the stream just
+        // like a file launch instead of dropping the URL on the lock screen.
+        state.stash_launch_url(url);
+        return;
+    }
+    std::thread::spawn(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+
+        let basename = url
+            .rsplit('/')
+            .next()
+            .unwrap_or("Network Stream")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("Network Stream");
+        let decoded = percent_decode_trivial(basename);
+        let title = if decoded.trim().is_empty() {
+            "Network Stream".to_string()
+        } else {
+            decoded
+        };
+
+        // Same classification as the in-app stream dialog: audio extensions
+        // or radio/podcast/audio hints, otherwise video.
+        let path_part = url.split(['?', '#']).next().unwrap_or(&url);
+        let lower_path = path_part.to_ascii_lowercase();
+        let lower_url = url.to_ascii_lowercase();
+        let is_audio = [
+            ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".wma",
+        ]
+        .iter()
+        .any(|ext| lower_path.ends_with(ext))
+            || ["radio", "podcast", "audio"].iter().any(|hint| lower_url.contains(hint));
+
+        let item = models::MediaItem {
+            id: -(now % 1_000_000_000),
+            path: url,
+            kind: if is_audio {
+                models::MediaKind::Audio
+            } else {
+                models::MediaKind::Video
+            },
+            title,
+            artist: Some(if is_audio {
+                "Audio Stream".to_string()
+            } else {
+                "Network Stream".to_string()
+            }),
+            album: Some("Stream".to_string()),
+            duration_ms: 0,
+            codec: None,
+            width: None,
+            height: None,
+            size_bytes: 0,
+            thumbnail_path: None,
+            favorite: false,
+            play_count: 0,
+            last_played_at: Some(now),
+            added_at: now,
+        };
+
+        if let Err(error) = state.play_media(&item) {
+            tracing::warn!("Could not play the launched stream: {error}");
+        }
+    });
+}
+
 pub fn run() {
     tracing_subscriber::fmt().init();
 
@@ -164,8 +338,21 @@ pub fn run() {
         // exits, so "Open with" reuses the running window instead of opening a
         // duplicate application.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let paths = media_paths_from_args(argv);
             focus_main_window(app);
+
+            // A second launch with --play-url reuses this window and plays the
+            // stream directly; it must never be imported as a local file.
+            if let Some(url) = play_url_from_args(argv.clone()) {
+                match app.try_state::<AppState>() {
+                    Some(state) => play_stream_url(state.inner().clone(), url),
+                    None => tracing::warn!(
+                        "A stream was opened before the application finished starting."
+                    ),
+                }
+                return;
+            }
+
+            let paths = media_paths_from_args(argv);
             if paths.is_empty() {
                 return;
             }
@@ -506,11 +693,20 @@ pub fn run() {
 
             restore_playback_session(&state);
 
-            // Files passed on the command line (file association / "Open with")
-            // are imported and the first one starts playing.
-            let launch_paths = media_paths_from_args(std::env::args());
-            if !launch_paths.is_empty() {
-                play_launched_files((*state).clone(), launch_paths);
+            // Direct stream launch: `Slide Up.exe --play-url=<url>` plays the
+            // URL without importing a file. This runs after session restore so
+            // the stream is the active item, and the window is revealed for an
+            // explicit stream launch even on a minimized/autostart startup.
+            if let Some(url) = play_url_from_args(std::env::args()) {
+                play_stream_url((*state).clone(), url);
+                focus_main_window(app.handle());
+            } else {
+                // Files passed on the command line (file association / "Open with")
+                // are imported and the first one starts playing.
+                let launch_paths = media_paths_from_args(std::env::args());
+                if !launch_paths.is_empty() {
+                    play_launched_files((*state).clone(), launch_paths);
+                }
             }
 
             Ok(())
@@ -527,6 +723,7 @@ pub fn run() {
             commands::workspace::set_workspace_password,
             commands::workspace::clear_workspace_password,
             commands::workspace::pending_workspace,
+            commands::launch::replay_pending_launch,
             commands::workspace::rename_workspace,
             commands::workspace::set_workspace_avatar,
             commands::workspace::clear_workspace_avatar,
@@ -647,4 +844,128 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SlideUp");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build an argv vector with a fake executable name at index 0.
+    fn args(values: &[&str]) -> Vec<String> {
+        std::iter::once("Slide Up.exe")
+            .chain(values.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn play_url_accepts_supported_schemes() {
+        for url in [
+            "http://example.test/audio.mp3",
+            "https://example.test/live/stream.m3u8",
+            "rtmp://example.test/live",
+            "rtsp://example.test/camera",
+            "HTTPS://example.test/uppercase",
+        ] {
+            let arg = format!("--play-url={url}");
+            assert_eq!(
+                play_url_from_args(args(&[&arg])),
+                Some(url.to_string()),
+                "scheme should be accepted: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn play_url_accepts_split_form() {
+        assert_eq!(
+            play_url_from_args(args(&[
+                "--play-url",
+                "https://example.test/stream.mp4"
+            ])),
+            Some("https://example.test/stream.mp4".to_string())
+        );
+    }
+
+    #[test]
+    fn play_url_rejects_invalid_values() {
+        assert_eq!(play_url_from_args(args(&[])), None);
+        assert_eq!(play_url_from_args(args(&["--other-flag"])), None);
+        assert_eq!(play_url_from_args(args(&["--play-url"])), None);
+        assert_eq!(play_url_from_args(args(&["--play-url="])), None);
+
+        for bad in [
+            "ftp://example.test/file.mp4",
+            "file:///C:/Media/song.mp3",
+            "javascript:alert(1)",
+            "example.test/stream.mp4",
+            "  https://example.test/spaced.mp4",
+        ] {
+            let arg = format!("--play-url={bad}");
+            assert_eq!(
+                play_url_from_args(args(&[&arg])),
+                None,
+                "invalid URL should be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn play_url_rejects_oversized_values() {
+        let long = format!("https://example.test/{}", "a".repeat(MAX_PLAY_URL_LEN));
+        assert!(long.len() > MAX_PLAY_URL_LEN);
+        let arg = format!("--play-url={long}");
+        assert_eq!(play_url_from_args(args(&[&arg])), None);
+    }
+
+    #[test]
+    fn play_url_ignores_bad_value_and_finds_later_valid_one() {
+        let bad = "--play-url=ftp://example.test/file.mp3".to_string();
+        let good = "--play-url=https://example.test/live".to_string();
+        assert_eq!(
+            play_url_from_args(args(&[&bad, &good])),
+            Some("https://example.test/live".to_string())
+        );
+    }
+
+    #[test]
+    fn positional_file_args_are_unaffected() {
+        let url = "https://example.test/live";
+        let arg = format!("--play-url={url}");
+        let argv = args(&[
+            "C:\\Media\\song.mp3",
+            &arg,
+            "--from-autostart",
+            "D:\\Media\\movie.mkv",
+        ]);
+        assert_eq!(play_url_from_args(argv.clone()), Some(url.to_string()));
+        assert_eq!(
+            media_paths_from_args(argv),
+            vec![
+                "C:\\Media\\song.mp3".to_string(),
+                "D:\\Media\\movie.mkv".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn split_play_url_value_is_not_imported_as_a_file() {
+        let argv = args(&[
+            "--play-url",
+            "https://example.test/live",
+            "C:\\Media\\song.mp3",
+        ]);
+        assert_eq!(
+            media_paths_from_args(argv),
+            vec!["C:\\Media\\song.mp3".to_string()]
+        );
+    }
+
+    #[test]
+    fn percent_decode_handles_valid_escapes_and_keeps_bad_ones() {
+        assert_eq!(percent_decode_trivial("My%20Stream.mp3"), "My Stream.mp3");
+        assert_eq!(percent_decode_trivial("plain.mp4"), "plain.mp4");
+        assert_eq!(percent_decode_trivial("bad%ZZ.mp4"), "bad%ZZ.mp4");
+        assert_eq!(percent_decode_trivial("%FF.mp4"), "%FF.mp4");
+    }
 }

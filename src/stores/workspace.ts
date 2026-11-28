@@ -45,6 +45,16 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     ready.value = true;
   }
 
+  /** Replay a file/stream launched via Explorer while the workspace was locked. */
+  async function replayStashedLaunch() {
+    try {
+      await api.replayPendingLaunch();
+    } catch (error) {
+      // A failed replay must never block access to the unlocked workspace.
+      console.warn("Could not replay the launched media:", error);
+    }
+  }
+
   async function create(name: string): Promise<WorkspaceCreation> {
     const created = await api.createWorkspace(name);
     lastRecoveryKey.value = created.recoveryKey;
@@ -67,7 +77,10 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   async function unlock() {
     await api.unlockWorkspace(selectedId.value ?? undefined);
     await refresh();
-    if (!locked.value) bootReady.value = true;
+    if (!locked.value) {
+      bootReady.value = true;
+      await replayStashedLaunch();
+    }
   }
 
   async function unlockWithPassword(password: string) {
@@ -75,7 +88,10 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     if (!id) throw new Error("No workspace is selected.");
     await api.unlockWorkspaceWithPassword(id, password);
     await refresh();
-    if (!locked.value) bootReady.value = true;
+    if (!locked.value) {
+      bootReady.value = true;
+      await replayStashedLaunch();
+    }
   }
 
   async function setPassword(password: string) {
@@ -143,6 +159,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     if (!locked.value) {
       bootReady.value = true;
       chooserVisible.value = false;
+      await replayStashedLaunch();
     }
   }
 

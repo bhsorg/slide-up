@@ -127,6 +127,34 @@ pub struct CacheIdentity {
     pub wmk: [u8; 32],
 }
 
+/// A media launch that arrived while the workspace was locked. Kept in memory
+/// only (no credentials or library data): it is replayed after the next
+/// successful unlock. Files and streams share a single slot, so the most
+/// recent launch wins if several arrive before the workspace is unlocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingLaunch {
+    Paths(Vec<String>),
+    Url(String),
+}
+
+/// Slot helpers are kept separate from `AppState` so stash/take can be unit
+/// tested without constructing an `AppHandle` or a database.
+fn stash_pending_launch(slot: &Mutex<Option<PendingLaunch>>, launch: PendingLaunch) {
+    *slot.lock().unwrap() = Some(launch);
+}
+
+fn take_pending_launch(slot: &Mutex<Option<PendingLaunch>>) -> Option<PendingLaunch> {
+    slot.lock().unwrap().take()
+}
+
+/// Put a claimed launch back only if no newer launch filled the slot meanwhile.
+fn restore_pending_launch(slot: &Mutex<Option<PendingLaunch>>, launch: PendingLaunch) {
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(launch);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub app: AppHandle,
@@ -144,6 +172,9 @@ pub struct AppState {
     /// Private playlists stay hidden until the workspace credential is
     /// presented again. Reset on every workspace switch/lock.
     private_unlocked: Arc<AtomicBool>,
+    /// Explorer "Open with" / `--play-url` launch deferred until unlock.
+    /// Wrapped in `Arc` so every clone of `AppState` shares the same slot.
+    pending_launch: Arc<Mutex<Option<PendingLaunch>>>,
 }
 
 impl AppState {
@@ -166,6 +197,7 @@ impl AppState {
             settings: Arc::new(Mutex::new(settings)),
             data_dir,
             private_unlocked: Arc::new(AtomicBool::new(false)),
+            pending_launch: Arc::new(Mutex::new(None)),
         });
 
         let callback_state = Arc::clone(&state);
@@ -214,6 +246,29 @@ impl AppState {
 
     pub fn is_locked(&self) -> bool {
         self.active.lock().unwrap().is_none()
+    }
+
+    /// Stash an OS-provided file launch until an unlock makes the library
+    /// reachable. Importing while locked would fail (and lose the paths).
+    pub fn stash_launch_paths(&self, paths: Vec<String>) {
+        stash_pending_launch(&self.pending_launch, PendingLaunch::Paths(paths));
+    }
+
+    /// Stash a `--play-url` launch until an unlock makes `play_media` usable.
+    pub fn stash_launch_url(&self, url: String) {
+        stash_pending_launch(&self.pending_launch, PendingLaunch::Url(url));
+    }
+
+    /// Claim the pending launch exactly once; the caller must replay it or put
+    /// it back (see `replay_pending_launch`) so it is never silently dropped.
+    pub fn take_pending_launch(&self) -> Option<PendingLaunch> {
+        take_pending_launch(&self.pending_launch)
+    }
+
+    /// Put a claimed launch back when the workspace turned out to be locked.
+    /// A launch that arrived in the meantime is newer and takes precedence.
+    pub fn restore_pending_launch(&self, launch: PendingLaunch) {
+        restore_pending_launch(&self.pending_launch, launch);
     }
 
     /// A queue item can still be listed after its local file is deleted.
@@ -612,5 +667,58 @@ impl AppState {
         }
         let _ = self.app.emit(events::SETTINGS_CHANGED, settings);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_launch_is_empty_until_stashed() {
+        let slot = Mutex::new(None);
+        assert_eq!(take_pending_launch(&slot), None);
+    }
+
+    #[test]
+    fn pending_launch_paths_are_taken_once() {
+        let slot = Mutex::new(None);
+        let paths = vec![r"C:\Media\song.mp3".to_string(), r"D:\Media\movie.mkv".to_string()];
+        stash_pending_launch(&slot, PendingLaunch::Paths(paths.clone()));
+        assert_eq!(take_pending_launch(&slot), Some(PendingLaunch::Paths(paths)));
+        assert_eq!(take_pending_launch(&slot), None);
+    }
+
+    #[test]
+    fn file_and_url_launches_share_one_slot_last_wins() {
+        let slot = Mutex::new(None);
+        let url = "https://example.test/live";
+        stash_pending_launch(&slot, PendingLaunch::Paths(vec!["a.mp4".to_string()]));
+        stash_pending_launch(&slot, PendingLaunch::Url(url.to_string()));
+        assert_eq!(
+            take_pending_launch(&slot),
+            Some(PendingLaunch::Url(url.to_string()))
+        );
+        assert_eq!(take_pending_launch(&slot), None);
+    }
+
+    #[test]
+    fn pending_launch_can_be_put_back_after_a_still_locked_check() {
+        let slot = Mutex::new(None);
+        let launch = PendingLaunch::Url("https://example.test/live".to_string());
+        stash_pending_launch(&slot, launch.clone());
+        assert_eq!(take_pending_launch(&slot), Some(launch.clone()));
+        // Still locked: replay puts the very same launch back for next unlock.
+        stash_pending_launch(&slot, launch.clone());
+        assert_eq!(take_pending_launch(&slot), Some(launch));
+    }
+
+    #[test]
+    fn restoring_does_not_overwrite_a_newer_launch() {
+        let slot = Mutex::new(None);
+        let newer = PendingLaunch::Url("https://example.test/new".to_string());
+        stash_pending_launch(&slot, newer.clone());
+        restore_pending_launch(&slot, PendingLaunch::Paths(vec!["old.mp4".to_string()]));
+        assert_eq!(take_pending_launch(&slot), Some(newer));
     }
 }

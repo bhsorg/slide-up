@@ -84,6 +84,8 @@ export const api = {
   setWorkspacePassword: (password: string) => call<void>("set_workspace_password", { password }),
   clearWorkspacePassword: (password: string) => call<void>("clear_workspace_password", { password }),
   pendingWorkspace: () => call<WorkspaceInfo>("pending_workspace"),
+  // Replays a file/stream launched while the workspace was locked.
+  replayPendingLaunch: () => call<boolean>("replay_pending_launch"),
   renameWorkspace: (id: string, name: string) => call<void>("rename_workspace", { id, name }),
   setWorkspaceAvatar: (path: string) => call<WorkspaceInfo>("set_workspace_avatar", { path }),
   clearWorkspaceAvatar: () => call<WorkspaceInfo>("clear_workspace_avatar"),
