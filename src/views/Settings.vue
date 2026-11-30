@@ -462,13 +462,18 @@ async function resetAll() {
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">Desktop player widget</div>
-                <div class="setting-hint">Show the compact always-on-top player on your desktop. It stays visible but drops behind the main window while the full player is open.</div>
+                <div class="setting-hint">Show the compact always-on-top player on your desktop. You can minimize it to the taskbar or restore it anytime.</div>
               </div>
               <div class="setting-control">
-                <input type="checkbox" class="toggle" :checked="settings.settings.playerWidget" @change="save({ playerWidget: ($event.target as HTMLInputElement).checked })" />
+                <input
+                  type="checkbox"
+                  class="toggle"
+                  :checked="settings.settings.playerWidget || settings.settings.taskbarWidget"
+                  @change="save({ playerWidget: ($event.target as HTMLInputElement).checked, taskbarWidget: false })"
+                />
               </div>
             </div>
-            <div v-if="settings.settings.playerWidget" class="setting-row">
+            <div v-if="settings.settings.playerWidget || settings.settings.taskbarWidget" class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">Keep widget when window closes</div>
                 <div class="setting-hint">Closing the main window hides it and leaves the compact player on your desktop. Restore from the widget or tray; quit from the tray menu.</div>
@@ -477,7 +482,16 @@ async function resetAll() {
                 <input type="checkbox" class="toggle" :checked="settings.settings.keepWidgetOnClose" @change="save({ keepWidgetOnClose: ($event.target as HTMLInputElement).checked })" />
               </div>
             </div>
-            <div v-if="settings.settings.playerWidget" class="setting-row">
+            <div v-if="settings.settings.playerWidget || settings.settings.taskbarWidget" class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">Taskbar widget transparency</div>
+                <div class="setting-hint">Fade the taskbar audio widget to minimum opacity when the pointer is away.</div>
+              </div>
+              <div class="setting-control">
+                <input type="checkbox" class="toggle" :checked="settings.settings.taskbarWidgetTransparent" @change="save({ taskbarWidgetTransparent: ($event.target as HTMLInputElement).checked })" />
+              </div>
+            </div>
+            <div v-if="settings.settings.playerWidget || settings.settings.taskbarWidget" class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">Minimum opacity — {{ settings.settings.playerWidgetMinOpacity }}%</div>
                 <div class="setting-hint">Used when the pointer is away from the widget.</div>
@@ -496,7 +510,7 @@ async function resetAll() {
                 />
               </div>
             </div>
-            <div v-if="settings.settings.playerWidget" class="setting-row">
+            <div v-if="settings.settings.playerWidget || settings.settings.taskbarWidget" class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">Maximum opacity — {{ settings.settings.playerWidgetMaxOpacity }}%</div>
                 <div class="setting-hint">Used while the pointer is over the widget.</div>

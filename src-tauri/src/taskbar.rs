@@ -64,6 +64,19 @@ pub fn setup_taskbar_buttons(window: &WebviewWindow) {
     }
 }
 
+/// Retry adding taskbar thumbnail buttons once the window is visible and has a
+/// Windows taskbar button (since `ThumbBarAddButtons` fails while hidden).
+pub fn ensure_buttons(window: &WebviewWindow) {
+    if BUTTONS_ADDED.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(raw_hwnd) = window.hwnd() else { return };
+    let hwnd = HWND(raw_hwnd.0 as _);
+    unsafe {
+        add_buttons(hwnd);
+    }
+}
+
 unsafe fn add_buttons(hwnd: HWND) {
     if BUTTONS_ADDED.load(Ordering::SeqCst) {
         return;

@@ -6,7 +6,7 @@ import { emit as emitAppEvent } from "@tauri-apps/api/event";
 import { Film, ListMusic, Music2, Search, X } from "@lucide/vue";
 import { useLibraryStore } from "../stores/library";
 import { usePlayerStore } from "../stores/player";
-import { events } from "../services/tauri";
+import { events, onEvent } from "../services/tauri";
 import { formatDuration } from "../types/media";
 
 const player = usePlayerStore();
@@ -15,20 +15,22 @@ const playlistWindow = getCurrentWindow();
 const ready = ref(false);
 const errorMessage = ref("");
 const searchQuery = ref("");
+let unlistenWorkspace: (() => void) | null = null;
 const filteredQueue = computed(() => {
   const query = searchQuery.value.trim().toLocaleLowerCase();
-  return player.queue
-    .map((item, index) => ({
-      item,
-      index,
-      thumbnailUrl: library.coverUrl(item),
-    }))
-    .filter(({ item }) =>
-      !query ||
-      [item.title, item.artist, item.album]
-        .filter((value): value is string => !!value)
-        .some((value) => value.toLocaleLowerCase().includes(query)),
-    );
+  const entries = player.queue.map((item, index) => ({ item, index }));
+  const matched = query
+    ? entries.filter(({ item }) =>
+        [item.title, item.artist, item.album]
+          .filter((value): value is string => !!value)
+          .some((value) => value.toLocaleLowerCase().includes(query)),
+      )
+    : entries;
+  return matched.map(({ item, index }) => ({
+    item,
+    index,
+    thumbnailUrl: library.coverUrl(item),
+  }));
 });
 
 onMounted(async () => {
@@ -36,20 +38,24 @@ onMounted(async () => {
   void getCurrentWebview().setBackgroundColor([0, 0, 0, 0]).catch((error: unknown) => {
     errorMessage.value = String(error);
   });
+  void onEvent<void>(events.workspaceChanged, () => {
+    library.clearCovers();
+  })
+    .then((unlisten) => {
+      unlistenWorkspace = unlisten;
+    })
+    .catch(() => {});
   try {
     await player.initialize();
     ready.value = true;
   } catch (error) {
     errorMessage.value = String(error);
   }
-  try {
-    await library.initialize();
-  } catch (error) {
-    errorMessage.value = errorMessage.value || String(error);
-  }
 });
 
 onBeforeUnmount(() => {
+  unlistenWorkspace?.();
+  unlistenWorkspace = null;
   player.dispose();
   library.dispose();
 });

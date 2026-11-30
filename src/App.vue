@@ -207,6 +207,7 @@ async function initializeDragDrop() {
 }
 
 let storesBooted = false;
+let deferMainBoot = false;
 async function bootstrapStores() {
   if (storesBooted) return;
   storesBooted = true;
@@ -229,7 +230,7 @@ watch(
       player.clearLocal();
       playlists.clearLocal();
     }
-    if (!bootReady || locked) return;
+    if (!bootReady || locked || deferMainBoot) return;
     if (id === wasId && wasBootReady && !wasLocked) return;
     void (async () => {
       if (storesBooted) {
@@ -249,6 +250,10 @@ onMounted(async () => {
     await applySurfaceMode();
     unlistenFocus = await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
       windowFocused.value = focused;
+      if (focused && deferMainBoot) {
+        deferMainBoot = false;
+        if (!workspace.locked) void bootstrapStores();
+      }
     });
     window.addEventListener("resize", onWindowResize);
     document.documentElement.dataset.theme = settings.theme;
@@ -264,24 +269,29 @@ onMounted(async () => {
       (settings.settings.startMinimized && !workspace.locked && workspace.bootReady) ||
       widgetOnlyLaunch
     ) {
+      deferMainBoot = true;
       void getCurrentWindow().hide().catch(() => {});
     } else {
       void getCurrentWindow().show().catch(() => {});
     }
     toast.initialize();
     shortcuts.initialize();
-    if (!workspace.locked) await bootstrapStores();
+    if (!workspace.locked && !deferMainBoot) await bootstrapStores();
   } finally {
-    // Keep the splash up briefly so it does not flash on very fast starts.
-    const remaining = Math.max(0, SPLASH_MS - (performance.now() - splashStartedAt));
-    if (remaining > 0) {
-      await new Promise((resolve) => window.setTimeout(resolve, remaining));
+    if (deferMainBoot) {
+      bootSplash?.remove();
+    } else {
+      // Keep the splash up briefly so it does not flash on very fast starts.
+      const remaining = Math.max(0, SPLASH_MS - (performance.now() - splashStartedAt));
+      if (remaining > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, remaining));
+      }
+      // Fade the single inline splash out at compact size, then grow into the
+      // full player window. No second Vue splash is mounted on top of it.
+      bootSplash?.classList.add("is-leaving");
+      await new Promise((resolve) => window.setTimeout(resolve, 420));
+      bootSplash?.remove();
     }
-    // Fade the single inline splash out at compact size, then grow into the
-    // full player window. No second Vue splash is mounted on top of it.
-    bootSplash?.classList.add("is-leaving");
-    await new Promise((resolve) => window.setTimeout(resolve, 420));
-    bootSplash?.remove();
     const win = getCurrentWindow();
     await win.setSize(new LogicalSize(MAIN_WIDTH, MAIN_HEIGHT)).catch(() => undefined);
     await win.center().catch(() => undefined);

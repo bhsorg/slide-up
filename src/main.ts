@@ -130,11 +130,13 @@ async function mount() {
   const { default: Root } =
     label === "player-widget"
       ? await import("./components/PlayerWidget.vue")
-      : label === "video-widget"
-        ? await import("./components/VideoWidget.vue")
-        : label === "playlist-widget"
-          ? await import("./components/PlaylistWidget.vue")
-          : await import("./App.vue");
+      : label === "taskbar-widget"
+        ? await import("./components/TaskbarWidget.vue")
+        : label === "video-widget"
+          ? await import("./components/VideoWidget.vue")
+          : label === "playlist-widget"
+            ? await import("./components/PlaylistWidget.vue")
+            : await import("./App.vue");
   const app = createApp(Root);
   app.use(createPinia());
   app.mount("#app");

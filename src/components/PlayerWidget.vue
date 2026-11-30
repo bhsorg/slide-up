@@ -7,6 +7,7 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   ListMusic,
   Maximize2,
+  Minus,
   Clapperboard,
   Music2,
   Pause,
@@ -174,7 +175,7 @@ function createWidgetWindow(
 ): Promise<WebviewWindow> {
   return new Promise((resolve, reject) => {
     const child = new WebviewWindow(label, {
-      url: "index.html",
+      url: "index.html?widget=1",
       title,
       width,
       height,
@@ -342,8 +343,30 @@ async function openMainWindow() {
   await api.restoreMainWindow();
 }
 
+async function minimizeToTaskbarWidget() {
+  try {
+    videoWidgetOpen.value = false;
+    playlistWidgetOpen.value = false;
+    const currentSettings = await api.getSettings();
+    await api.updateSettings({
+      ...currentSettings,
+      playerWidget: false,
+      taskbarWidget: true,
+    });
+  } finally {
+    await Promise.allSettled([
+      api.setWidgetVideo(false),
+      WebviewWindow.getByLabel(VIDEO_WIDGET_LABEL).then((w) => w?.hide()),
+      WebviewWindow.getByLabel(PLAYLIST_WIDGET_LABEL).then((w) => w?.hide()),
+      widgetWindow.hide(),
+    ]);
+  }
+}
+
 async function closeWidget() {
   try {
+    videoWidgetOpen.value = false;
+    playlistWidgetOpen.value = false;
     const currentSettings = await api.getSettings();
     if (currentSettings.playerWidget) {
       await api.updateSettings({ ...currentSettings, playerWidget: false });
@@ -356,7 +379,12 @@ async function closeWidget() {
   } finally {
     // Hide, do not destroy: recreating the WebView2 window on every toggle
     // is what causes the CPU/RAM spike.
-    await widgetWindow.hide().catch(() => {});
+    await Promise.allSettled([
+      api.setWidgetVideo(false),
+      WebviewWindow.getByLabel(VIDEO_WIDGET_LABEL).then((w) => w?.hide()),
+      WebviewWindow.getByLabel(PLAYLIST_WIDGET_LABEL).then((w) => w?.hide()),
+      widgetWindow.hide(),
+    ]);
   }
 }
 
@@ -410,6 +438,14 @@ function onDragEnd(event: PointerEvent) {
   if (activeDragPointer !== event.pointerId) return;
   activeDragPointer = null;
   dragState = null;
+  const target = event.currentTarget as HTMLElement | null;
+  if (target?.hasPointerCapture(event.pointerId)) {
+    try {
+      target.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore if capture was already released.
+    }
+  }
   if (dragAnimationFrame) {
     cancelAnimationFrame(dragAnimationFrame);
     dragAnimationFrame = 0;
@@ -417,9 +453,16 @@ function onDragEnd(event: PointerEvent) {
   const position = pendingDragPosition;
   pendingDragPosition = null;
   if (position) {
-    void widgetWindow.setPosition(position).catch((error: unknown) => {
-      widgetError.value = String(error);
-    });
+    void widgetWindow
+      .setPosition(position)
+      .then(() => {
+        if (videoWidgetOpen.value || playlistWidgetOpen.value) {
+          return positionWidgetStack(videoWidgetOpen.value, playlistWidgetOpen.value);
+        }
+      })
+      .catch((error: unknown) => {
+        widgetError.value = String(error);
+      });
     // Remember the drop spot so the widget returns here after a restart.
     void settings.patch({ playerWidgetX: position.x, playerWidgetY: position.y }).catch(() => {});
   }
@@ -466,6 +509,9 @@ function toggleVolumeSlider() {
         </div>
 
         <div class="header-actions">
+          <button class="icon-button" title="Minimize to taskbar widget" @click="minimizeToTaskbarWidget">
+            <Minus :size="14" />
+          </button>
           <button class="icon-button" title="Open full window" @click="openMainWindow">
             <Maximize2 :size="14" />
           </button>

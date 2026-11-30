@@ -6,13 +6,14 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use tauri::{AppHandle, Manager, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindowBuilder};
 
 use crate::state::AppState;
 
 pub const LABEL: &str = "player-widget";
 pub const VIDEO_LABEL: &str = "video-widget";
 pub const PLAYLIST_LABEL: &str = "playlist-widget";
+pub const TASKBAR_LABEL: &str = "taskbar-widget";
 
 const RIGHT_MARGIN: i32 = 24;
 const BOTTOM_MARGIN: i32 = 64;
@@ -27,6 +28,11 @@ struct WidgetState {
 }
 
 fn widget_state() -> &'static Mutex<WidgetState> {
+    static STATE: OnceLock<Mutex<WidgetState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(WidgetState::default()))
+}
+
+fn taskbar_state() -> &'static Mutex<WidgetState> {
     static STATE: OnceLock<Mutex<WidgetState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WidgetState::default()))
 }
@@ -85,8 +91,10 @@ fn apply_z_order(app: &AppHandle) {
 }
 
 fn set_topmost(app: &AppHandle, topmost: bool) {
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.set_always_on_top(topmost);
+    for label in [LABEL, VIDEO_LABEL, PLAYLIST_LABEL] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.set_always_on_top(topmost);
+        }
     }
 }
 
@@ -163,13 +171,31 @@ fn after_show(app: &AppHandle) {
 
 /// Hide the widget instead of destroying it. Recreating a WebView2 window on
 /// every toggle causes a visible CPU/RAM spike, so the window is reused.
+/// Also hides any detached video/playlist widgets and returns the mpv surface
+/// to the main window so they do not remain floating or blurred.
 pub fn hide(app: &AppHandle) {
     widget_state().lock().unwrap().visible = false;
 
-    // The webview may already have revealed itself while creation was pending,
-    // so always hide an existing window, not just a settled one.
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.hide();
+    let thread_app = app.clone();
+    let hide_all = move || {
+        if let Some(state) = thread_app.try_state::<AppState>() {
+            if let Err(error) = state.mpv.set_widget_video(&thread_app, false) {
+                tracing::warn!("Could not return the video surface on widget hide: {error}");
+            }
+        }
+        // The webview may already have revealed itself while creation was pending,
+        // so always hide existing windows, not just settled ones.
+        for label in [LABEL, VIDEO_LABEL, PLAYLIST_LABEL] {
+            if let Some(window) = thread_app.get_webview_window(label) {
+                let _ = window.hide();
+            }
+        }
+        let _ = thread_app.emit(crate::events::VIDEO_WIDGET_VISIBILITY, false);
+        let _ = thread_app.emit(crate::events::PLAYLIST_WIDGET_VISIBILITY, false);
+    };
+
+    if let Err(error) = app.run_on_main_thread(hide_all) {
+        tracing::warn!("Could not schedule widget hide: {error}");
     }
 }
 
@@ -186,6 +212,12 @@ pub fn destroy(app: &AppHandle) {
         state.pending_create = false;
     }
 
+    {
+        let mut state = taskbar_state().lock().unwrap();
+        state.visible = false;
+        state.pending_create = false;
+    }
+
     // This runs on the main thread already (window close / tray / taskbar), so
     // return the borrowed HWND to the main window *before* the widget is
     // destroyed. Queueing this used to let widget destruction race the
@@ -196,7 +228,7 @@ pub fn destroy(app: &AppHandle) {
         }
     }
 
-    for label in [LABEL, VIDEO_LABEL, PLAYLIST_LABEL] {
+    for label in [LABEL, VIDEO_LABEL, PLAYLIST_LABEL, TASKBAR_LABEL] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = window.destroy();
         }
@@ -336,4 +368,241 @@ fn focus_main(app: &AppHandle) {
             let _ = window.set_focus();
         }
     }
+}
+
+/// Sync the audio-only taskbar widget with its persisted setting.
+pub fn sync_taskbar(app: &AppHandle, enabled: bool) {
+    if enabled {
+        show_taskbar(app);
+    } else {
+        hide_taskbar(app);
+    }
+}
+
+/// Re-apply the taskbar widget state from `AppState::settings`.
+pub fn sync_taskbar_from_settings(app: &AppHandle) {
+    let enabled = app
+        .try_state::<AppState>()
+        .and_then(|state| state.settings.lock().ok().map(|s| s.taskbar_widget))
+        .unwrap_or(false);
+    sync_taskbar(app, enabled);
+}
+
+fn show_taskbar(app: &AppHandle) {
+    let queue_create = {
+        let mut state = taskbar_state().lock().unwrap();
+        state.visible = true;
+        if state.pending_create || app.get_webview_window(TASKBAR_LABEL).is_some() {
+            false
+        } else {
+            state.pending_create = true;
+            true
+        }
+    };
+
+    if queue_create {
+        let thread_app = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            let still_wanted = taskbar_state().lock().unwrap().visible;
+            if !still_wanted {
+                taskbar_state().lock().unwrap().pending_create = false;
+                return;
+            }
+            if let Err(error) = create_taskbar(&thread_app) {
+                taskbar_state().lock().unwrap().pending_create = false;
+                tracing::warn!("Could not create {TASKBAR_LABEL}: {error}");
+                return;
+            }
+            taskbar_state().lock().unwrap().pending_create = false;
+            if taskbar_state().lock().unwrap().visible {
+                dock_taskbar(&thread_app);
+            }
+        }) {
+            taskbar_state().lock().unwrap().pending_create = false;
+            tracing::warn!("Could not schedule {TASKBAR_LABEL}: {error}");
+        }
+        return;
+    }
+
+    let thread_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        dock_taskbar(&thread_app);
+        if let Some(window) = thread_app.get_webview_window(TASKBAR_LABEL) {
+            let _ = window.show();
+            let _ = window.set_always_on_top(true);
+        }
+    });
+}
+
+fn hide_taskbar(app: &AppHandle) {
+    taskbar_state().lock().unwrap().visible = false;
+    let thread_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = thread_app.get_webview_window(TASKBAR_LABEL) {
+            let _ = window.hide();
+        }
+    });
+}
+
+fn create_taskbar(app: &AppHandle) -> tauri::Result<()> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == TASKBAR_LABEL)
+        .ok_or(tauri::Error::WindowNotFound)?;
+
+    let window = WebviewWindowBuilder::from_config(app, config)?.build()?;
+    let _ = window.set_always_on_top(true);
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+            GWLP_HWNDPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            WS_EX_NOACTIVATE,
+        };
+        if let Ok(hwnd) = window.hwnd() {
+            let hwnd = hwnd.0;
+            let tray_class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
+                // Make Shell_TrayWnd the owner so clicking/activating the Windows
+                // taskbar never pushes this widget behind the taskbar.
+                let tray_hwnd = FindWindowW(tray_class.as_ptr(), std::ptr::null());
+                if !tray_hwnd.is_null() {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tray_hwnd as isize);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    dock_taskbar(app);
+    Ok(())
+}
+
+/// Position the audio-only widget on the right side of the Windows taskbar,
+/// matching the taskbar's height and sitting just left of the system tray,
+/// or restore the user's last dragged position.
+fn dock_taskbar(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(TASKBAR_LABEL) else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let width = (290.0 * scale).round() as i32;
+
+    if let Some((x, y, height)) = remembered_taskbar_position(app, width, scale) {
+        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            width as u32,
+            height as u32,
+        )));
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, FindWindowW, GetWindowRect,
+        };
+        let tray_class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+        let notify_class: Vec<u16> = "TrayNotifyWnd\0".encode_utf16().collect();
+        unsafe {
+            let tray_hwnd = FindWindowW(tray_class.as_ptr(), std::ptr::null());
+            let mut tray_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if !tray_hwnd.is_null() && GetWindowRect(tray_hwnd, &mut tray_rect) != 0 {
+                let taskbar_height = (tray_rect.bottom - tray_rect.top).max(32);
+                let notify_hwnd = FindWindowExW(
+                    tray_hwnd,
+                    std::ptr::null_mut(),
+                    notify_class.as_ptr(),
+                    std::ptr::null(),
+                );
+                let mut notify_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let gap = (8.0 * scale).round() as i32;
+                let right_edge = if !notify_hwnd.is_null()
+                    && GetWindowRect(notify_hwnd, &mut notify_rect) != 0
+                    && notify_rect.left > tray_rect.left
+                {
+                    notify_rect.left - gap
+                } else {
+                    tray_rect.right - gap
+                };
+                let x = (right_edge - width).max(tray_rect.left);
+                let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    width as u32,
+                    taskbar_height as u32,
+                )));
+                let _ = window.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(x, tray_rect.top),
+                ));
+                return;
+            }
+        }
+    }
+
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.get_webview_window("main").and_then(|w| w.current_monitor().ok().flatten()));
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let size = monitor.size();
+    let origin = monitor.position();
+    let area = monitor.work_area();
+    let monitor_bottom = origin.y + size.height as i32;
+    let work_bottom = area.position.y + area.size.height as i32;
+    let taskbar_height = (monitor_bottom - work_bottom).max((40.0 * scale).round() as i32);
+    let x = origin.x + size.width as i32 - width - (12.0 * scale).round() as i32;
+    let y = monitor_bottom - taskbar_height;
+    let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+        width as u32,
+        taskbar_height as u32,
+    )));
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+}
+
+/// Use the user's last dragged taskbar widget position, clamped inside full monitor bounds
+/// (including the taskbar area).
+fn remembered_taskbar_position(app: &AppHandle, width: i32, scale: f64) -> Option<(i32, i32, i32)> {
+    let state = app.try_state::<AppState>()?;
+    let (x, y) = {
+        let settings = state.settings.lock().ok()?;
+        (settings.taskbar_widget_x? as i32, settings.taskbar_widget_y? as i32)
+    };
+    let monitor = app.available_monitors().ok()?.into_iter().find(|monitor| {
+        let origin = monitor.position();
+        let bounds = monitor.size();
+        x >= origin.x
+            && y >= origin.y
+            && x < origin.x + bounds.width as i32
+            && y < origin.y + bounds.height as i32
+    })?;
+    let origin = monitor.position();
+    let size = monitor.size();
+    let area = monitor.work_area();
+    let monitor_bottom = origin.y + size.height as i32;
+    let work_bottom = area.position.y + area.size.height as i32;
+    let height = (monitor_bottom - work_bottom).max((40.0 * scale).round() as i32);
+    let max_x = origin.x + size.width as i32 - width;
+    let max_y = monitor_bottom - height;
+    Some((
+        x.clamp(origin.x, max_x.max(origin.x)),
+        y.clamp(origin.y, max_y.max(origin.y)),
+        height,
+    ))
 }

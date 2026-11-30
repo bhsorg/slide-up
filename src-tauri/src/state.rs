@@ -658,6 +658,9 @@ impl AppState {
         if previous.player_widget != settings.player_widget {
             crate::widget::sync(&self.app, settings.player_widget);
         }
+        if previous.taskbar_widget != settings.taskbar_widget {
+            crate::widget::sync_taskbar(&self.app, settings.taskbar_widget);
+        }
         self.mpv.apply_settings(settings, Some(&previous))?;
         if previous.shuffle != settings.shuffle {
             self.mpv.set_shuffle(settings.shuffle)?;

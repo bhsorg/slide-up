@@ -617,7 +617,14 @@ impl MpvClient {
         height: i64,
         radius: i64,
     ) -> Result<()> {
-        *self.video_widget_rect.lock().unwrap() = Some((x, y, width, height, radius));
+        let next = (x, y, width, height, radius);
+        {
+            let mut rect = self.video_widget_rect.lock().unwrap();
+            if *rect == Some(next) {
+                return Ok(());
+            }
+            *rect = Some(next);
+        }
         if *self.video_target.lock().unwrap() != VideoTarget::VideoWidget {
             return Ok(());
         }
@@ -691,6 +698,10 @@ impl MpvClient {
         }
         drop(surface_guard);
         *target = desired;
+        if !active {
+            // Clear any widget-only blur filter when returning the surface to main.
+            let _ = self.set_string_property("vf", "");
+        }
         Ok(())
     }
 

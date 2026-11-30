@@ -9,7 +9,20 @@ let preferencesLoaded = false;
 export type LyricsStatus = "idle" | "loading" | "ready" | "notfound" | "error";
 
 // One cache per media id, shared by every surface that shows lyrics.
+const LYRICS_CACHE_LIMIT = 50;
 const cache = new Map<number, LyricsResult | null>();
+
+function cacheLyrics(mediaId: number, result: LyricsResult | null) {
+  if (cache.has(mediaId)) {
+    cache.delete(mediaId);
+  }
+  cache.set(mediaId, result);
+  while (cache.size > LYRICS_CACHE_LIMIT) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
 
 /** Whether the lyrics panel is currently shown (persists across view switches). */
 const showLyrics = ref(false);
@@ -72,7 +85,7 @@ async function load(item: LyricsSource | null, force = false): Promise<void> {
     const stored = await api.getLyrics(item.id).catch(() => null);
     if (trackId.value !== item.id) return;
     if (stored && stored.found && stored.result) {
-      cache.set(item.id, stored.result);
+      cacheLyrics(item.id, stored.result);
       apply(stored.result, item.id);
       return;
     }
@@ -85,7 +98,7 @@ async function load(item: LyricsSource | null, force = false): Promise<void> {
 
   try {
     const result = await findLyrics(item);
-    cache.set(item.id, result);
+    cacheLyrics(item.id, result);
     // Persist real lyrics or empty result
     void api.saveLyrics(item.id, result).catch(() => {});
     if (trackId.value === item.id) apply(result, item.id);

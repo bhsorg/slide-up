@@ -354,6 +354,22 @@ pub fn run() {
 
             let paths = media_paths_from_args(argv);
             if paths.is_empty() {
+                #[cfg(windows)]
+                std::thread::spawn(|| {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+                    };
+                    let title: Vec<u16> = "Slide Up\0".encode_utf16().collect();
+                    let text: Vec<u16> = "Slide Up is already running.\0".encode_utf16().collect();
+                    unsafe {
+                        MessageBoxW(
+                            std::ptr::null_mut(),
+                            text.as_ptr(),
+                            title.as_ptr(),
+                            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                        );
+                    }
+                });
                 return;
             }
             match app.try_state::<AppState>() {
@@ -492,11 +508,12 @@ pub fn run() {
             app.manage(models.clone());
             app.manage(upscalers.clone());
 
-            // The SenseVoice/ONNX engine is intentionally NOT loaded here.
-            // It is only initialized from the explicit "Load engine" action in
-            // Settings → Live captions, keeping startup and the OS responsive.
-
+            // Show the desktop widget as early as possible on autostart /
+            // widget-only launches instead of waiting for tray/taskbar setup.
             let startup = state.settings.lock().unwrap().clone();
+            if started_from_autostart() && startup.player_widget && !locked {
+                widget::show_if_enabled(app.handle());
+            }
 
             // Tray icon with a context menu. Tauri's tray manager already keeps
             // a reference alive; storing another clone in managed state would
@@ -599,6 +616,10 @@ pub fn run() {
                     // Covers restoring the main window from the taskbar or by
                     // clicking it: the widget must step aside when it returns.
                     if let tauri::WindowEvent::Focused(true) = event {
+                        if let Some(main_win) = close_handle.get_webview_window("main") {
+                            #[cfg(windows)]
+                            taskbar::ensure_buttons(&main_win);
+                        }
                         crate::widget::sync_with_main_window(&close_handle);
                     }
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -654,7 +675,7 @@ pub fn run() {
             let widget_only = !workspace_locked
                 && !multiple_workspaces
                 && started_from_autostart()
-                && startup.player_widget;
+                && (startup.player_widget || startup.taskbar_widget);
             let main_hidden = !workspace_locked
                 && !multiple_workspaces
                 && (startup.start_minimized || widget_only);
@@ -680,6 +701,11 @@ pub fn run() {
                 widget::show_if_enabled(app.handle());
             } else {
                 widget::sync_with_main_window(app.handle());
+            }
+            if !startup.player_widget {
+                widget::sync_taskbar_from_settings(app.handle());
+            } else {
+                widget::sync_taskbar(app.handle(), false);
             }
 
             if startup.auto_scan_on_startup {

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "widget",
   "description": "Minimal permissions for the floating player widget",
-  "windows": ["player-widget"],
+  "windows": ["player-widget", "taskbar-widget"],
   "permissions": [
     "core:default",
     "core:webview:allow-create-webview-window",

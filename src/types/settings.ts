@@ -81,6 +81,8 @@ export interface AppSettings {
   startMinimized: boolean;
   minimizeToTray: boolean;
   taskbarControls: boolean;
+  /** Show the audio-only compact widget on the right side of the taskbar. */
+  taskbarWidget: boolean;
   /** Show the compact always-on-top player widget on the desktop. */
   playerWidget: boolean;
   /** Hide the main window on close instead of quitting while the widget stays. */
@@ -89,9 +91,14 @@ export interface AppSettings {
   playerWidgetMinOpacity: number;
   /** Opacity while the pointer is over the desktop player widget (0-100). */
   playerWidgetMaxOpacity: number;
+  /** Apply widget opacity settings to the taskbar audio widget. */
+  taskbarWidgetTransparent: boolean;
   /** Last dragged widget position in physical pixels; null docks bottom-right. */
   playerWidgetX: number | null;
   playerWidgetY: number | null;
+  /** Last dragged taskbar audio widget position in physical pixels; null docks on taskbar right. */
+  taskbarWidgetX: number | null;
+  taskbarWidgetY: number | null;
   customExtensions: CustomExtension[];
   /** Whether live captions are enabled (requires the model to be downloaded). */
   liveCaptionsEnabled: boolean;
@@ -148,12 +155,16 @@ export const defaultSettings = (): AppSettings => ({
   startMinimized: false,
   minimizeToTray: false,
   taskbarControls: false,
-  playerWidget: false,
+  taskbarWidget: false,
+  playerWidget: true,
   keepWidgetOnClose: false,
   playerWidgetMinOpacity: 10,
   playerWidgetMaxOpacity: 100,
+  taskbarWidgetTransparent: true,
   playerWidgetX: null,
   playerWidgetY: null,
+  taskbarWidgetX: null,
+  taskbarWidgetY: null,
   customExtensions: [],
   liveCaptionsEnabled: false,
   captionDevice: "auto",
